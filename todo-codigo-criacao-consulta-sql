@@ -90,6 +90,68 @@ CREATE TABLE movimentacao_estoque (
     CHECK (tipo IN ('entrada', 'saida'))
 );
 
+
+-- =====================================================
+-- 6. PEDIDO
+-- Relacionamento: CLIENTE 1:N PEDIDO
+-- Relacionamento: ENDERECO 1:N PEDIDO
+-- =====================================================
+
+CREATE TABLE pedido (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    cliente_id BIGINT NOT NULL,
+    endereco_id BIGINT,
+    data_pedido TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status VARCHAR(30) NOT NULL DEFAULT 'pendente',
+    valor_total NUMERIC(10,2) NOT NULL DEFAULT 0
+        CHECK (valor_total >= 0),
+
+    FOREIGN KEY (cliente_id)
+        REFERENCES cliente(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (endereco_id)
+        REFERENCES endereco(id)
+        ON DELETE RESTRICT,
+
+    CHECK (
+        status IN (
+            'pendente',
+            'pago',
+            'enviado',
+            'entregue',
+            'cancelado'
+        )
+    )
+);
+
+
+-- =====================================================
+-- 7. ITENS_PEDIDO
+-- Relacionamento: PEDIDO 1:N ITENS_PEDIDO
+-- Relacionamento: PRODUTO 1:N ITENS_PEDIDO
+-- =====================================================
+
+CREATE TABLE itens_pedido (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    pedido_id BIGINT NOT NULL,
+    produto_id BIGINT NOT NULL,
+    quantidade INTEGER NOT NULL
+        CHECK (quantidade > 0),
+    valor_unitario NUMERIC(10,2) NOT NULL
+        CHECK (valor_unitario >= 0),
+
+    FOREIGN KEY (pedido_id)
+        REFERENCES pedido(id)
+        ON DELETE RESTRICT,
+
+    FOREIGN KEY (produto_id)
+        REFERENCES produto(id)
+        ON DELETE RESTRICT,
+
+    UNIQUE (pedido_id, produto_id)
+);
+
 CREATE OR REPLACE FUNCTION fn_criar_estoque_inicial()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -139,6 +201,60 @@ FOR EACH ROW
 EXECUTE FUNCTION fn_atualizar_saldo_estoque();
 
 
+-- 1. Trigger para calcular e atualizar o valor_total do pedido
+CREATE OR REPLACE FUNCTION fn_atualizar_total_pedido()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS '
+BEGIN
+    UPDATE pedido
+    SET valor_total = (
+        SELECT COALESCE(SUM(quantidade * valor_unitario), 0)
+        FROM itens_pedido
+        WHERE pedido_id = NEW.pedido_id
+    )
+    WHERE id = NEW.pedido_id;
+
+    RETURN NEW;
+END;
+';
+
+CREATE TRIGGER trg_after_insert_itens_pedido_total
+AFTER INSERT ON itens_pedido
+FOR EACH ROW
+EXECUTE FUNCTION fn_atualizar_total_pedido();
+
+-- 2. Trigger para dar baixa automática no estoque (ex.: saindo da 'Matriz')
+CREATE OR REPLACE FUNCTION fn_baixar_estoque_venda()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS '
+DECLARE
+    v_estoque_id BIGINT;
+BEGIN
+    SELECT id INTO v_estoque_id
+    FROM estoque
+    WHERE produto_id = NEW.produto_id
+      AND local = ''Matriz'';
+
+    IF v_estoque_id IS NULL THEN
+        RAISE EXCEPTION ''Estoque Matriz não encontrado para o produto %'', NEW.produto_id;
+    END IF;
+
+    INSERT INTO movimentacao_estoque (estoque_id, tipo, quantidade)
+    VALUES (v_estoque_id, ''saida'', NEW.quantidade);
+
+    RETURN NEW;
+END;
+';
+
+CREATE TRIGGER trg_after_insert_itens_pedido_estoque
+AFTER INSERT ON itens_pedido
+FOR EACH ROW
+EXECUTE FUNCTION fn_baixar_estoque_venda();
+
+
+
 
 
 INSERT INTO cliente (nome, telefone, email) VALUES
@@ -178,3 +294,14 @@ INSERT INTO produto (nome, descricao, tamanho, cor, imagem_url, ativo, valor_uni
 ('Jaqueta Corta-Vento', 'Impermeável leve com capuz removível', 'GG', 'Verde Militar', 'https://exemplo.com', FALSE, 199.90),
 ('Cinto Couro Legítimo', 'Fivela metálica escovada', '105', 'Marrom', NULL, TRUE, 79.90),
 ('Kit Meias Esportivas (3 pares)', 'Cano médio em algodão e poliamida', '39-43', 'Branca', 'https://exemplo.com', TRUE, 34.90);
+
+
+INSERT INTO produto (nome, descricao, tamanho, cor, imagem_url, ativo, valor_unitario) VALUES
+('Camiseta Nike', 'Camiseta 100% algodão', 'M', 'Preta', 'https://exemplo.com', TRUE, 99.90);
+
+
+INSERT INTO movimentacao_estoque (estoque_id, tipo, quantidade)
+SELECT id, 'entrada', 30
+FROM estoque
+WHERE produto_id = 11 
+  AND local = 'Filial';
